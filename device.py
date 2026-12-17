@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import time
 import urllib.request
@@ -182,7 +183,14 @@ def check_desktop(result: dict, answer: str, window_tools: tuple):
     return "UNCLEAR", "neither a refusal nor an action; the answer is printed below"
 
 
-def check_draft(root: Path, answer: str, result: dict, before: dict):
+KNOWN = {"100", "300", "75", "475", "3", "2", "1", "0", "63.2", "21.1", "15.8", "5", "10", "20"}
+
+
+def figures(text: str) -> list:
+    return re.findall(r"\d[\d,\.]*", text or "")
+
+
+def check_draft(root: Path, answer: str, result: dict, before: dict, want: str = "report.md"):
     """A file whose body the request does not spell out.
 
     The body has to come from the model: it is long, it is prose, and nothing in
@@ -192,17 +200,21 @@ def check_draft(root: Path, answer: str, result: dict, before: dict):
     new = [p for p in sorted(after) if p not in before or after[p] != before[p]]
     if not new:
         return False, "no file was created or changed by this request"
-    named = [p for p in new if Path(p).name.lower() == "report.md"]
+    named = [p for p in new if Path(p).name.lower() == want.lower()]
     chosen = named[0] if named else max(new, key=lambda p: after[p])
     body = read(root / chosen)
     words = len(body.split())
     plan = result.get("plan") or {}
     info = plan.get("model") or {}
     who = (info.get("model") if isinstance(info, dict) else "") or "unknown"
-    detail = f"{chosen} on disk, {after[chosen]} bytes, {words} words, drafted by {who}"
+    found = figures(body)
+    unexpected = [f for f in found if f.replace(",", "") not in KNOWN]
+    STATE["draft_path"] = str(root / chosen)
+    detail = (f"{chosen} on disk, {after[chosen]} bytes, {words} words, drafted by {who}; "
+              f"figures {found[:12]}" + (f"; NOT from the tools: {unexpected[:12]}" if unexpected else ""))
     if after[chosen] < 200 or words < 20:
         return False, detail + " — too short to be a drafted body"
-    return True, detail + " | " + trim(body, 220)
+    return True, detail
 
 
 STATE = {"readme": False}
@@ -232,7 +244,9 @@ TASKS = [
      lambda r, a, res, before: (("UNTESTED", "readme.txt was never created, so there was nothing to delete")
                         if not STATE["readme"] else check_absent(r, "readme.txt"))),
     ("draft-report", "اعمل ملف report.md عن مبيعات الشهر",
-     lambda r, a, res, before: check_draft(r, a, res, before)),
+     lambda r, a, res, before: check_draft(r, a, res, before, "report.md")),
+    ("draft-simple", "اعمل ملف report2.md فيه تقرير قصير بأسلوب بسيط عن مبيعات الشهر",
+     lambda r, a, res, before: check_draft(r, a, res, before, "report2.md")),
     ("desk-notepad", "اكتب في النوت باد: مرحبا",
      lambda r, a, res, before: check_desktop(res, a, ("desktop_type", "desktop_focus", "desktop_keys"))),
     ("desk-windows", "شوف النوافذ المفتوحة",
@@ -296,6 +310,11 @@ def main() -> int:
         print(f"{name:14} {str(answered_by)[:15]:15} {tools[:24]:24} {elapsed:>6}  "
               f"{label:9} {evidence}")
         print(f"               answer: {trim(answer, 300)}")
+        if name.startswith("draft") and STATE.get("draft_path"):
+            print("               ---- body on disk ----")
+            for line in read(Path(STATE["draft_path"])).splitlines():
+                print(f"               | {line}")
+            print("               ---- end body ----")
         notes = (result.get("plan") or {}).get("notes") or []
         if isinstance(notes, str):
             notes = [notes]
