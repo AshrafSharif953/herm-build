@@ -22,6 +22,10 @@ on:
         description: "attach the built .msix to a release on the private repo"
         type: boolean
         default: false
+      measure_jais:
+        description: "download the pinned Jais-3 3.7B model and measure decode speed on CPU"
+        type: boolean
+        default: true
   push:
     branches: [main]
 
@@ -35,7 +39,7 @@ concurrency:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 80
     env:
       SRC_REPO: AshrafSharif953/herm-ai
       REF: ${{ github.event.inputs.ref || 'main' }}
@@ -149,6 +153,93 @@ jobs:
           }
           if ($code -ne 0) { "SELFTEST: FAIL"; exit 1 }
           "SELFTEST: PASS"
+
+      - name: Fetch the pinned model and runtime
+        if: ${{ github.event_name == 'push' || github.event.inputs.measure_jais == 'true' }}
+        shell: pwsh
+        run: |
+          $data = Join-Path $env:LOCALAPPDATA "HERM\local"
+          New-Item -ItemType Directory -Force -Path $data | Out-Null
+          $model = Join-Path $data "Jais-3-3.7B-Q4_K_M.gguf"
+          $wantSize = 3156606176
+          $wantHash = "d2039e169049f0646f79bc27aec82ffc0842ff9af1bf75bfc16628929636e09a"
+          if (-not (Test-Path $model) -or (Get-Item $model).Length -ne $wantSize) {
+            "model: downloading IFM/Jais-3-3.7B-GGUF Jais-3-3.7B-Q4_K_M.gguf"
+            curl.exe -L --fail --retry 3 --retry-delay 5 --silent --show-error -o $model "https://huggingface.co/IFM/Jais-3-3.7B-GGUF/resolve/main/Jais-3-3.7B-Q4_K_M.gguf"
+            if ($LASTEXITCODE -ne 0) { "MODEL: FAIL (download)"; exit 1 }
+          }
+          $len = (Get-Item $model).Length
+          $hash = (Get-FileHash $model -Algorithm SHA256).Hash.ToLower()
+          "model: $len bytes sha256 $hash"
+          if ($len -ne $wantSize) { "MODEL: FAIL (size $len, expected $wantSize)"; exit 1 }
+          if ($hash -ne $wantHash) { "MODEL: FAIL (sha256 does not match the pin)"; exit 1 }
+          "MODEL: OK (hash matches the pin)"
+
+          $zip = Join-Path $env:RUNNER_TEMP "llama-b13417-cpu-x64.zip"
+          curl.exe -L --fail --silent --show-error -o $zip "https://github.com/ggml-org/llama.cpp/releases/download/b13417/llama-b13417-bin-win-cpu-x64.zip"
+          if ($LASTEXITCODE -ne 0) { "RUNTIME: FAIL (download)"; exit 1 }
+          Expand-Archive -Path $zip -DestinationPath $data -Force
+          foreach ($exe in @("llama-server.exe", "llama-bench.exe")) {
+            $found = Get-ChildItem -Path $data -Recurse -Filter $exe -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $found) { "RUNTIME: FAIL ($exe is not in the b13417 cpu x64 zip)"; exit 1 }
+            if ($found.DirectoryName -ne $data) { Copy-Item $found.FullName (Join-Path $data $exe) -Force }
+          }
+          "runtime: llama-server.exe and llama-bench.exe in place, b13417 cpu x64"
+
+      - name: Measure Jais-3 3.7B on CPU
+        if: ${{ github.event_name == 'push' || github.event.inputs.measure_jais == 'true' }}
+        shell: pwsh
+        timeout-minutes: 30
+        run: |
+          Set-Location src
+          powershell -ExecutionPolicy Bypass -File scripts\measure-jais.ps1 *> "$env:RUNNER_TEMP\jais.log"
+          "MEASURE exit: $LASTEXITCODE"
+
+      - name: Peak working set while answering
+        if: always() && (github.event_name == 'push' || github.event.inputs.measure_jais == 'true')
+        shell: pwsh
+        run: |
+          Set-Location src
+          $data = Join-Path $env:LOCALAPPDATA "HERM\local"
+          $model = Join-Path $data "Jais-3-3.7B-Q4_K_M.gguf"
+          $server = Join-Path $data "llama-server.exe"
+          if (-not (Test-Path $server) -or -not (Test-Path $model)) { "RSS: not measured (model or runtime missing)"; exit 0 }
+          $p = Start-Process -FilePath $server -PassThru -WindowStyle Hidden -ArgumentList @("-m", "`"$model`"", "--host", "127.0.0.1", "--port", "8100", "-c", "2048", "-t", "4", "--jinja")
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 120; $i++) {
+              Start-Sleep -Milliseconds 500
+              try { Invoke-RestMethod "http://127.0.0.1:8100/v1/models" -TimeoutSec 2 | Out-Null; $ready = $true; break } catch {}
+            }
+            if (-not $ready) { "RSS: server never answered"; exit 0 }
+            $prompt = (Get-Content scripts\arabic-eval.json -Raw | ConvertFrom-Json).prompts[0].text
+            $body = @{ model = "local-model"; temperature = 0.2; stream = $false; max_tokens = 64;
+                       messages = @(@{ role = "user"; content = $prompt }) } | ConvertTo-Json -Depth 6
+            $t = [Diagnostics.Stopwatch]::StartNew()
+            $null = Invoke-RestMethod "http://127.0.0.1:8100/v1/chat/completions" -Method Post -ContentType "application/json; charset=utf-8" -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 600
+            $t.Stop()
+            Start-Sleep -Seconds 2
+            $proc = Get-Process -Id $p.Id -ErrorAction SilentlyContinue
+            if ($proc) {
+              "rss: peak working set $([math]::Round($proc.PeakWorkingSet64 / 1MB, 1)) MB while answering ($([math]::Round($t.Elapsed.TotalSeconds,1)) s for 64 tokens)"
+            } else { "RSS: process gone before it could be sampled" }
+          } finally { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force } }
+
+      - name: Jais results
+        if: always() && (github.event_name == 'push' || github.event.inputs.measure_jais == 'true')
+        shell: pwsh
+        run: |
+          $log = "$env:RUNNER_TEMP\jais.log"
+          if (-not (Test-Path $log)) { "JAIS: no measurement output"; exit 0 }
+          $lines = Get-Content $log
+          "---- llama-bench and the per-prompt table ----"
+          $lines | Where-Object { $_ -match '^== |^load:|^\|' } | Select-Object -First 80
+          "---- prompt rows ----"
+          $lines | Where-Object { $_ -match '^\s*(p0|p1|p2|p3|p4|p5|p6|p7|p8|p9)\b|^Decision:|^MEASURE exit' }
+          if (-not ($lines | Where-Object { $_ -match '^load:' })) {
+            "---- no load line: last 25 lines of the run ----"
+            $lines | Select-Object -Last 25
+          }
 
       - name: Attach the package to a release on the private repo
         if: ${{ github.event.inputs.publish == 'true' && success() }}
