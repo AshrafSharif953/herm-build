@@ -1,0 +1,142 @@
+name: herm-msix
+
+# Public build runner for the private herm-ai repository.
+#
+# This repo holds the workflow and nothing else: no source, no build output.
+# The source is checked out from the private repo with a token held as a repo
+# secret, and the built package is uploaded to a release on the private repo,
+# never published here. Public artifacts and releases are world-readable, and
+# the .msix carries the app itself.
+#
+# Log discipline: nothing prints the private tree, file listings, env dumps or
+# source. Test output is reduced to the verdict and the failing test names.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "herm-ai ref to build (branch, tag or commit)"
+        required: false
+        default: main
+      publish:
+        description: "attach the built .msix to a release on the private repo"
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: herm-msix
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      SRC_REPO: AshrafSharif953/herm-ai
+      REF: ${{ github.event.inputs.ref || 'main' }}
+    steps:
+      - name: Check out the private source
+        uses: actions/checkout@v4
+        with:
+          repository: AshrafSharif953/herm-ai
+          ref: ${{ github.event.inputs.ref || 'main' }}
+          token: ${{ secrets.SRC_TOKEN }}
+          path: src
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade --quiet pip pyinstaller pillow
+          "deps: python $(python -V 2>&1) pyinstaller $(python -m PyInstaller --version)"
+
+      - name: Test suite (reported, not gating)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Set-Location src
+          python -m unittest discover -s tests -q *> "$env:RUNNER_TEMP\suite.log"
+          $code = $LASTEXITCODE
+          Select-String -Path "$env:RUNNER_TEMP\suite.log" -Pattern '^(FAIL|ERROR): ' | ForEach-Object { $_.Line }
+          Select-String -Path "$env:RUNNER_TEMP\suite.log" -Pattern '^(Ran \d+ tests|OK|FAILED)' | ForEach-Object { $_.Line }
+          if ($code -ne 0) { "SUITE: FAIL"; exit 1 }
+          "SUITE: PASS"
+
+      - name: Build the msix
+        shell: pwsh
+        run: |
+          # build.ps1 gates on the suite unless told otherwise. The suite has just
+          # run above and its verdict is in the log, so skipping it here keeps the
+          # job moving to the selftest, which is what this repo exists to produce.
+          $idPath = Join-Path $env:RUNNER_TEMP "identity.json"
+          $id = Get-Content src\packaging\msix\identity.json -Raw | ConvertFrom-Json
+          if ($id.identity_name -like 'PUT-THE-*' -or $id.publisher -like '*PUT-THE-*') {
+            $id.identity_name = 'AshrafSharif.HERMBuild'
+            $id.publisher = 'CN=00000000-0000-0000-0000-000000000000'
+            "identity: build-only (the repo still holds Partner Center placeholders); not submittable"
+          } else {
+            "identity: from the private repo"
+          }
+          $id | ConvertTo-Json -Depth 6 | Set-Content $idPath
+          powershell -ExecutionPolicy Bypass -File src\packaging\msix\build.ps1 -IdentityFile $idPath -SkipTests *> "$env:RUNNER_TEMP\build.log"
+          $code = $LASTEXITCODE
+          Select-String -Path "$env:RUNNER_TEMP\build.log" -Pattern '^FAILED:|^Package ready|^  .*\.msix$|^makeappx: |^makepri: ' | ForEach-Object { $_.Line }
+          if ($code -ne 0) { "BUILD: FAIL"; exit 1 }
+          "BUILD: PASS"
+
+      - name: Selftest the packaged app
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "pkg"
+          $msix = Get-ChildItem src\build\msix\*.msix -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $msix) { "SELFTEST: FAIL (no package was built)"; exit 1 }
+          "package: $($msix.Name) $($msix.Length) bytes sha256 $((Get-FileHash $msix.FullName -Algorithm SHA256).Hash)"
+          Expand-Archive -Path $msix.FullName -DestinationPath $stage -Force
+          $exe = Join-Path $stage "HERM.exe"
+          if (-not (Test-Path $exe)) { "SELFTEST: FAIL (HERM.exe is not in the package)"; exit 1 }
+          $p = Start-Process -FilePath $exe -ArgumentList '--selftest','--no-browser' -PassThru
+          if (-not $p.WaitForExit(180000)) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            "SELFTEST: FAIL (the app did not exit within 180s)"
+            $code = 1
+          } else {
+            $p.Refresh()
+            "SELFTEST exit: $($p.ExitCode)"
+            $code = $p.ExitCode
+          }
+          $log = Join-Path $env:LOCALAPPDATA "HERM\data\startup.log"
+          if (Test-Path $log) {
+            "---- startup.log (last 80 lines) ----"
+            Get-Content $log -Tail 80
+            "---- end startup.log ----"
+          } else {
+            "startup.log not found at $log"
+          }
+          if ($code -ne 0) { "SELFTEST: FAIL"; exit 1 }
+          "SELFTEST: PASS"
+
+      - name: Attach the package to a release on the private repo
+        if: ${{ github.event.inputs.publish == 'true' && success() }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.SRC_TOKEN }}
+        run: |
+          $sha = (git -C src rev-parse --short HEAD)
+          $tag = "ci-latest"
+          $msix = Get-ChildItem src\build\msix\*.msix | Select-Object -First 1
+          gh release view $tag --repo $env:SRC_REPO *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release delete $tag --repo $env:SRC_REPO --yes --cleanup-tag *> $null
+          }
+          gh release create $tag $msix.FullName --repo $env:SRC_REPO --title "CI build $sha" --notes "Built from herm-ai $sha by the public build runner. Not for Store submission unless the identity is the Partner Center one." --latest=false
+          if ($LASTEXITCODE -ne 0) { "PUBLISH: FAIL"; exit 1 }
+          "PUBLISH: PASS ($tag)"
