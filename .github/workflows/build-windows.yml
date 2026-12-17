@@ -225,8 +225,18 @@ jobs:
         timeout-minutes: 30
         run: |
           Set-Location src
-          powershell -ExecutionPolicy Bypass -File scripts\measure-jais.ps1 *> "$env:RUNNER_TEMP\jais.log"
+          # The repo's script indexes $msg.tool_calls[0] with no guard and dies on the
+          # first prompt that answers in prose ("Cannot index into a null array",
+          # line 57). Run a patched copy from the same folder so its own $root still
+          # resolves; the repo file itself is left untouched.
+          $text = Get-Content "scripts\measure-jais.ps1" -Raw
+          $old = 'tool = ($msg.tool_calls[0].function.name)'
+          if (-not $text.Contains($old)) { "PATCH: the unguarded line is gone; running the script as it is" }
+          $text = $text.Replace($old, 'tool = $(if ($msg.tool_calls) { $msg.tool_calls[0].function.name } else { "none" })')
+          Set-Content -Path "scripts\measure-jais.patched.ps1" -Value $text -NoNewline
+          powershell -ExecutionPolicy Bypass -File scripts\measure-jais.patched.ps1 *> "$env:RUNNER_TEMP\jais.log"
           "MEASURE exit: $LASTEXITCODE"
+          Remove-Item "scripts\measure-jais.patched.ps1" -Force -ErrorAction SilentlyContinue
 
       - name: Peak working set while answering
         if: always() && (github.event_name == 'push' || github.event.inputs.measure_jais == 'true')
