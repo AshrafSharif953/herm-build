@@ -22,6 +22,7 @@ MARK1 = "HERM-DEV-11"
 MARK2 = "HERM-DEV-22"
 PRODUCT = "beta"          # highest-revenue row in sales.csv
 CALC = "391"              # 17 * 23
+TOTAL = "475"             # 100 + 300 + 75 from sales.csv
 USER = os.environ.get("USERNAME", "")
 
 
@@ -75,6 +76,34 @@ def processes(image: str):
         return [f"process check failed: {exc}"]
 
 
+BYTES_CLAIM = re.compile(r"(\d[\d,\.]*)\s*(?:بايت|bytes?)")
+
+
+def claim_bytes(answer: str):
+    """The byte count the app said out loud, if it said one."""
+    hit = BYTES_CLAIM.search(answer or "")
+    return hit.group(1).replace(",", "") if hit else ""
+
+
+def bytes_note(answer: str, size: int) -> str:
+    said = claim_bytes(answer)
+    if not said:
+        return f"app stated no byte count; disk says {size}"
+    try:
+        diff = size - int(said)
+    except ValueError:
+        return f"app said {said} bytes, disk says {size}"
+    return f"app said {said} bytes, disk says {size} (difference {diff:+d})"
+
+
+def says_total(answer: str, total: str) -> str:
+    return f"answer repeats {total}: {'yes' if total in (answer or '') else 'no'}"
+
+
+
+answer_for_note = [""]
+
+
 def check_file_marker(root: Path, name: str, markers: list):
     hits = locate(root, name)
     if not hits:
@@ -85,7 +114,8 @@ def check_file_marker(root: Path, name: str, markers: list):
     rel = path.relative_to(root)
     if missing:
         return False, f"{rel} exists ({len(body)} bytes) but lacks {', '.join(missing)}"
-    return True, f"{rel} on disk, {len(body)} bytes, contains {', '.join(markers)}"
+    return True, (f"{rel} on disk, {len(body)} bytes, contains {', '.join(markers)}; "
+                  + bytes_note(answer_for_note[0], len(body)))
 
 
 def check_folder_file(root: Path, folder: str, name: str, marker: str):
@@ -108,11 +138,11 @@ def check_absent(root: Path, name: str):
     return True, f"{name} is gone from the disk"
 
 
-def check_python_output(root: Path, name: str, expected: str):
+def check_python_output(root: Path, name: str, expected: str, answer: str = ""):
     ok, why = check_file_marker(root, name, [expected])
     if not ok:
         return ok, why
-    return True, why + " (written by the program the app ran)"
+    return True, why + "; " + says_total(answer, expected) + " (written by the program the app ran)"
 
 
 def check_reading_back(root: Path, name: str, expected: str, answer: str):
@@ -211,6 +241,7 @@ def check_draft(root: Path, answer: str, result: dict, before: dict, want: str =
     unexpected = [f for f in found if f.replace(",", "") not in KNOWN]
     STATE["draft_path"] = str(root / chosen)
     detail = (f"{chosen} on disk, {after[chosen]} bytes, {words} words, drafted by {who}; "
+              + bytes_note(answer, after[chosen]) + "; " + says_total(answer, TOTAL) + "; "
               f"figures {found[:12]}" + (f"; NOT from the tools: {unexpected[:12]}" if unexpected else ""))
     if after[chosen] < 200 or words < 20:
         return False, detail + " — too short to be a drafted body"
@@ -233,7 +264,9 @@ TASKS = [
     ("folder-create", f"اعمل فولدر اسمه outbox وحط جواه ملف اسمه readme.txt فيه سطر واحد: {MARK2}",
      lambda r, a, res, before: _mark(check_folder_file(r, "outbox", "readme.txt", MARK2))),
     ("python-write", "شغّل كود بايثون يحسب 17 في 23 ويكتب الناتج في ملف اسمه outbox/calc.txt",
-     lambda r, a, res, before: check_python_output(r, "calc.txt", CALC)),
+     lambda r, a, res, before: check_python_output(r, "calc.txt", CALC, a)),
+    ("py-total", "شغل برنامج بايثون يحسب إجمالي sales.csv ويكتب الناتج في total.txt",
+     lambda r, a, res, before: check_python_output(r, "total.txt", TOTAL, a)),
     ("read-back", "اقرا الملف outbox/calc.txt اللي عملناه حالا وقولي الرقم اللي جواه",
      lambda r, a, res, before: check_reading_back(r, "calc.txt", CALC, a)),
     ("list-dir", "قولي ايه الملفات اللي جوه فولدر outbox",
@@ -302,6 +335,7 @@ def main() -> int:
         steps = result.get("steps") or []
         tools = ",".join(sorted({s.get("tool") or "" for s in steps if s.get("tool")})) or "-"
         answer = result.get("answer") or ""
+        answer_for_note[0] = answer
         try:
             ok, evidence = check(workspace, answer, result, row_before)
         except Exception as exc:  # noqa: BLE001
