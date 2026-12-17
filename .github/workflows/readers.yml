@@ -1,0 +1,89 @@
+name: readers
+
+# Does the packaged build actually read a PDF and a DOCX, in the frozen process?
+# Runs the package's own checker (HERM.exe --check-readers) and verify_package.py.
+# Workflow and harness only: no source, no artifacts, no releases here.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: herm-readers
+  cancel-in-progress: false
+
+jobs:
+  readers:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+    steps:
+      - name: Check out the harness
+        uses: actions/checkout@v4
+        with:
+          path: harness
+
+      - name: Check out the private source
+        uses: actions/checkout@v4
+        with:
+          repository: AshrafSharif953/herm-ai
+          ref: main
+          token: ${{ secrets.SRC_TOKEN }}
+          path: src
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies
+        shell: pwsh
+        run: python -m pip install --upgrade --quiet pip pyinstaller pillow
+
+      - name: Build the package
+        shell: pwsh
+        run: |
+          "source HEAD: $(git -C src rev-parse --short HEAD)"
+          $idPath = Join-Path $env:RUNNER_TEMP "identity.json"
+          $id = Get-Content src\packaging\msix\identity.json -Raw | ConvertFrom-Json
+          if ($id.identity_name -like 'PUT-THE-*' -or $id.publisher -like '*PUT-THE-*') {
+            $id.identity_name = 'AshrafSharif.HERMBuild'
+            $id.publisher = 'CN=00000000-0000-0000-0000-000000000000'
+          }
+          $id | ConvertTo-Json -Depth 6 | Set-Content $idPath
+          powershell -ExecutionPolicy Bypass -File src\packaging\msix\build.ps1 -IdentityFile $idPath -SkipTests *> "$env:RUNNER_TEMP\build.log"
+          if ($LASTEXITCODE -ne 0) { "BUILD: FAIL"; Get-Content "$env:RUNNER_TEMP\build.log" -Tail 25; exit 1 }
+          $msix = Get-ChildItem src\build\msix\*.msix | Select-Object -First 1
+          Expand-Archive -Path $msix.FullName -DestinationPath "C:\herm-pkg" -Force
+          "BUILD: PASS  $($msix.Name)"
+
+      - name: Readers, in the packaged process
+        shell: pwsh
+        run: |
+          $scratch = Join-Path $env:RUNNER_TEMP "readers"
+          New-Item -ItemType Directory -Force -Path $scratch | Out-Null
+          $out = Join-Path $env:RUNNER_TEMP "readers.out"
+          $err = Join-Path $env:RUNNER_TEMP "readers.err"
+          $p = Start-Process -FilePath "C:\herm-pkg\HERM.exe" -PassThru -NoNewWindow `
+               -ArgumentList @("--check-readers","--data-dir",$scratch,"--workspace",$scratch) `
+               -RedirectStandardOutput $out -RedirectStandardError $err
+          if (-not $p.WaitForExit(300000)) { $p.Kill(); "check-readers: killed after 300s"; exit 1 }
+          "check-readers: exit code $($p.ExitCode)"
+          "---- stdout"
+          if (Test-Path $out) { Get-Content $out }
+          "---- stderr"
+          if (Test-Path $err) { Get-Content $err }
+          if ($p.ExitCode -ne 0) { exit 1 }
+
+      - name: The package's own checker
+        shell: pwsh
+        run: |
+          $code = 0
+          python src\packaging\msix\verify_package.py --stage C:\herm-pkg 2>&1 | Tee-Object -Variable lines
+          if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
+          "verify_package: exit code $code"
+          if ($code -ne 0) { exit $code }
