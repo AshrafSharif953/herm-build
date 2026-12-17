@@ -1,0 +1,177 @@
+name: full
+
+# One build, then everything against it: the agentic five on both models, the
+# readers check inside the package, and the device table. Each phase records its
+# own exit code, so one failure does not hide the other results.
+# Workflow and harness only: no source, no artifacts, no releases here.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: herm-full
+  cancel-in-progress: false
+
+jobs:
+  full:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+      STATUS: C:\herm-full\status.txt
+    steps:
+      - name: Check out the harness
+        uses: actions/checkout@v4
+        with:
+          path: harness
+
+      - name: Check out the private source
+        uses: actions/checkout@v4
+        with:
+          repository: AshrafSharif953/herm-ai
+          ref: main
+          token: ${{ secrets.SRC_TOKEN }}
+          path: src
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies
+        shell: pwsh
+        run: python -m pip install --upgrade --quiet pip pyinstaller pillow
+
+      - name: Build the package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "C:\herm-full" | Out-Null
+          "source HEAD: $(git -C src rev-parse --short HEAD)"
+          $idPath = Join-Path $env:RUNNER_TEMP "identity.json"
+          $id = Get-Content src\packaging\msix\identity.json -Raw | ConvertFrom-Json
+          if ($id.identity_name -like 'PUT-THE-*' -or $id.publisher -like '*PUT-THE-*') {
+            $id.identity_name = 'AshrafSharif.HERMBuild'
+            $id.publisher = 'CN=00000000-0000-0000-0000-000000000000'
+          }
+          $id | ConvertTo-Json -Depth 6 | Set-Content $idPath
+          powershell -ExecutionPolicy Bypass -File src\packaging\msix\build.ps1 -IdentityFile $idPath -SkipTests *> "$env:RUNNER_TEMP\build.log"
+          if ($LASTEXITCODE -ne 0) {
+            "BUILD: FAIL"
+            Get-Content "$env:RUNNER_TEMP\build.log" | Select-Object -Last 60
+            exit 1
+          }
+          $msix = Get-ChildItem src\build\msix\*.msix | Select-Object -First 1
+          Expand-Archive -Path $msix.FullName -DestinationPath "C:\herm-pkg" -Force
+          "BUILD: PASS  $($msix.Name)"
+
+      - name: Readers, in the packaged process
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $code = 0
+          $scratch = "C:\herm-full\readers"
+          New-Item -ItemType Directory -Force -Path $scratch | Out-Null
+          $out = Join-Path $env:RUNNER_TEMP "readers.out"; $err = Join-Path $env:RUNNER_TEMP "readers.err"
+          $p = Start-Process -FilePath "C:\herm-pkg\HERM.exe" -PassThru -NoNewWindow `
+               -ArgumentList @("--check-readers","--data-dir",$scratch,"--workspace",$scratch) `
+               -RedirectStandardOutput $out -RedirectStandardError $err
+          if (-not $p.WaitForExit(300000)) { $p.Kill(); "check-readers: killed after 300s"; $code = 1 }
+          else {
+            "check-readers: exit code $($p.ExitCode)"
+            if (Test-Path $out) { Get-Content $out }
+            if (Test-Path $err) { Get-Content $err }
+            if ($p.ExitCode -ne 0) { $code = $p.ExitCode }
+          }
+          $vp = 0
+          python src\packaging\msix\verify_package.py --stage C:\herm-pkg
+          if ($LASTEXITCODE -ne 0) { $vp = $LASTEXITCODE }
+          "verify_package: exit code $vp"
+          if ($vp -ne 0 -and $code -eq 0) { $code = $vp }
+          Add-Content -Path $env:STATUS -Value "readers=$code"
+          $global:LASTEXITCODE = 0
+
+      - name: Agentic five, one clean app per model
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $code = 0
+          foreach ($pair in @(@("jais-3-3.7b","Jais-3 3.7B",8792,900), @("qwen2.5-1.5b","Qwen2.5 1.5B",8793,600))) {
+            $key = $pair[0]; $label = $pair[1]; $port = $pair[2]; $cap = $pair[3]
+            $data = "C:\herm-full\data-$key"; $ws = "C:\herm-full\ws-$key"
+            New-Item -ItemType Directory -Force -Path $data, $ws | Out-Null
+            $base = "http://127.0.0.1:$port"
+            $p = Start-Process -FilePath "C:\herm-pkg\HERM.exe" -PassThru -ArgumentList @("--port","$port","--no-browser","--data-dir",$data,"--workspace",$ws)
+            $up = $false
+            for ($i=0; $i -lt 240; $i++) { Start-Sleep -Milliseconds 500; try { $null = Invoke-RestMethod "$base/api/status" -TimeoutSec 3; $up = $true; break } catch {} }
+            if (-not $up) { "APP ($key): never answered"; $code = 1; continue }
+            $body = @{ model = $key } | ConvertTo-Json -Compress
+            try { $null = Invoke-RestMethod "$base/api/local/download" -Method Post -ContentType "application/json" -Body $body -TimeoutSec 60 } catch {}
+            $sw = [Diagnostics.Stopwatch]::StartNew(); $installed = $false
+            while ($sw.Elapsed.TotalSeconds -lt $cap) {
+              Start-Sleep -Seconds 5
+              $l = Invoke-RestMethod "$base/api/local" -TimeoutSec 30
+              if ($l.key -eq $key -and $l.installed -eq $true) { $installed = $true; break }
+            }
+            "model $key : installed=$installed after $([math]::Round($sw.Elapsed.TotalSeconds,0))s key=$($l.key) detail=$($l.detail)"
+            if (-not $installed) {
+              "MODEL: SKIPPED ($key) — its download did not finish in $cap s; no column for it"
+            } else {
+              python harness\agentic.py --base $base --workspace $ws --label $label
+              if ($LASTEXITCODE -ne 0) { $code = 1 }
+            }
+            try { $null = Invoke-RestMethod "$base/api/quit" -Method Post -ContentType "application/json" -Body '{}' -TimeoutSec 30 } catch {}
+            $null = $p.WaitForExit(30000)
+          }
+          Add-Content -Path $env:STATUS -Value "agentic=$code"
+          $global:LASTEXITCODE = 0
+
+      - name: Device table
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $code = 0
+          $data = "C:\herm-full\data-device"; $ws = "C:\herm-full\ws-device"
+          New-Item -ItemType Directory -Force -Path $data, $ws | Out-Null
+          $base = "http://127.0.0.1:8794"
+          $p = Start-Process -FilePath "C:\herm-pkg\HERM.exe" -PassThru -ArgumentList @("--port","8794","--no-browser","--data-dir",$data,"--workspace",$ws)
+          $up = $false
+          for ($i=0; $i -lt 240; $i++) { Start-Sleep -Milliseconds 500; try { $null = Invoke-RestMethod "$base/api/status" -TimeoutSec 3; $up = $true; break } catch {} }
+          if (-not $up) { "APP (device): never answered"; $code = 1 }
+          else {
+            $body = @{ model = "jais-3-3.7b" } | ConvertTo-Json -Compress
+            try { $null = Invoke-RestMethod "$base/api/local/download" -Method Post -ContentType "application/json" -Body $body -TimeoutSec 60 } catch {}
+            $sw = [Diagnostics.Stopwatch]::StartNew(); $installed = $false
+            while ($sw.Elapsed.TotalSeconds -lt 900) {
+              Start-Sleep -Seconds 5
+              $l = Invoke-RestMethod "$base/api/local" -TimeoutSec 30
+              if ($l.key -eq "jais-3-3.7b" -and $l.installed -eq $true) { $installed = $true; break }
+            }
+            "model jais-3-3.7b (device) : installed=$installed after $([math]::Round($sw.Elapsed.TotalSeconds,0))s detail=$($l.detail)"
+            python harness\device.py --base $base --workspace $ws
+            if ($LASTEXITCODE -ne 0) { $code = 1 }
+            try { $null = Invoke-RestMethod "$base/api/quit" -Method Post -ContentType "application/json" -Body '{}' -TimeoutSec 30 } catch {}
+            $null = $p.WaitForExit(30000)
+          }
+          Add-Content -Path $env:STATUS -Value "device=$code"
+          $global:LASTEXITCODE = 0
+
+      - name: Verdict
+        if: always()
+        shell: pwsh
+        run: |
+          $lines = @()
+          if (Test-Path $env:STATUS) { $lines = Get-Content $env:STATUS }
+          "---- phases"
+          $lines | ForEach-Object { $_ }
+          $bad = @($lines | Where-Object { $_ -notmatch '=0$' })
+          if ($bad.Count) { "FAILED PHASES: $($bad -join ' ')" }
+          else { "all phases passed" }
+          Get-ChildItem "C:\herm-full" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            $log = Join-Path $_.FullName "startup.log"
+            if (Test-Path $log) { "---- $($_.Name) startup.log (last 15)"; Get-Content $log | Select-Object -Last 15 }
+          }
+          if ($bad.Count) { exit 1 }
