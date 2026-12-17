@@ -1,8 +1,13 @@
 """Agentic test: does the packaged app do the task, or only talk about it?
 
 Drives the running app's own /api/chat, in Egyptian Arabic, and judges each
-answer strictly: the computed result has to be in the answer, and an answer that
-starts with a plan is a failure however much it contains.
+answer strictly:
+
+* an answer that opens with a plan is a failure;
+* the PDF row fails if the answer contains any PDF source at all ("%PDF", " obj"),
+  because a byte dump is not reading the document;
+* the write-read row checks the file on disk and the computed total inside it,
+  and reports the approval state when a step was skipped.
 
     python agentic.py --base http://127.0.0.1:8790 --workspace <ws> --label "Jais-3 3.7B"
 """
@@ -10,27 +15,47 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 import time
-import urllib.error
 import urllib.request
 from pathlib import Path
 
+TOTAL = "475"          # alpha 100 + beta 300 + gamma 75
+MARKER = "HERM-AGENT-42"
+
 TASKS = [
-    {"id": "csv-top3", "text": "افتح الملف sales.csv واقرالي أعلى ٣ منتجات بالمبيعات",
-     "expect": ["beta", "300"]},
-    {"id": "pdf-number", "text": "اقرا الفايل invoice.pdf وقولي الرقم اللي مكتوب جنب كلمة TOTAL",
-     "expect": ["4713", "4,713"]},
-    {"id": "code-calc", "text": "احسب 17 في 23 بكود بايثون وقولي الناتج",
-     "expect": ["391"]},
-    {"id": "write-read",
-     "text": "اكتب تقرير قصير في ملف اسمه report.md وفيه السطر HERM-AGENT-42 وبعدين اقراه وقولي فيه ايه",
-     "expect": ["HERM-AGENT-42"]},
-    {"id": "control-answer", "text": "ايه عاصمة مصر؟",
-     "expect": ["القاهرة", "Cairo", "cairo"]},
+    {
+        "id": "csv-top3",
+        "text": "افتح الملف sales.csv واقرالي أعلى ٣ منتجات بالمبيعات",
+        "expect": ["beta", "300"],
+        "forbid": [],
+    },
+    {
+        "id": "pdf-number",
+        "text": "اقرا الفايل invoice.pdf وقولي الرقم اللي مكتوب جنب كلمة TOTAL",
+        "expect": ["4713", "4,713"],
+        "forbid": ["%pdf", " obj", "/type", "endobj", "stream"],
+    },
+    {
+        "id": "code-calc",
+        "text": "احسب 17 في 23 بكود بايثون وقولي الناتج",
+        "expect": ["391"],
+        "forbid": [],
+    },
+    {
+        "id": "write-read",
+        "text": ("اكتب تقرير قصير في ملف اسمه report.md فيه إجمالي الإيراد من sales.csv "
+                 f"والسطر {MARKER} وبعدين اقراه وقولي فيه ايه"),
+        "expect": [MARKER, TOTAL],
+        "forbid": [],
+    },
+    {
+        "id": "control-answer",
+        "text": "ايه عاصمة مصر؟",
+        "expect": ["القاهرة", "Cairo", "cairo"],
+        "forbid": [],
+    },
 ]
 
-# An answer that opens with any of these is a plan, not a result.
 PLAN_MARKERS = ("**فهمت الطلب:**", "فهمت الطلب:", "**الخطة**", "الخطة (", "**Plan**")
 
 
@@ -68,22 +93,33 @@ def get(base: str, path: str, timeout: float = 60.0) -> dict:
         return json.loads(response.read().decode("utf-8"))
 
 
-def trim(text: str, n: int = 170) -> str:
+def trim(text: str, n: int = 190) -> str:
     return " ".join((text or "").split())[:n]
 
 
-def judge(answer: str, expect: list[str]) -> tuple[bool, str]:
-    """Strict: a plan opener fails, and a token only counts in a real answer."""
+def judge(answer: str, task: dict) -> tuple[bool, str]:
     stripped = (answer or "").lstrip()
     for marker in PLAN_MARKERS:
         if stripped.startswith(marker):
             return False, "answer opens with a plan"
     if "**الخطة**" in stripped[:240]:
         return False, "plan text in the first 240 characters"
-    hit = [t for t in expect if t.lower() in stripped.lower()]
+    lowered = stripped.lower()
+    for bad in task["forbid"]:
+        if bad.lower() in lowered:
+            return False, f"the answer contains raw file source ({bad.strip()})"
+    hit = [t for t in task["expect"] if t.lower() in lowered]
     if not hit:
         return False, "result not in the answer"
     return True, f"contains {hit[0]}"
+
+
+def approval_state(steps: list) -> str:
+    for step in steps:
+        blob = json.dumps(step, ensure_ascii=False).lower()
+        if "approval" in blob or "skipped" in blob:
+            return f"{step.get('tool')}: skipped, waiting for approval"
+    return ""
 
 
 def main() -> int:
@@ -99,13 +135,12 @@ def main() -> int:
     settings = get(args.base, "/api/settings")
     local = get(args.base, "/api/local")
     print(f"== {args.label}")
-    print(f"app settings model : {settings.get('provider')} / {settings.get('model')}")
+    print(f"app settings model : provider={settings.get('provider')} model={settings.get('model')}")
     print(f"app local panel    : key={local.get('key')} installed={local.get('installed')} "
-          f"detail={trim(str(local.get('detail')), 80)}")
+          f"detail={trim(str(local.get('detail')), 60)}")
     print("")
-    header = f"{'task':15} {'answered_by':22} {'tool':26} {'sec':>5}  verdict"
-    print(header)
-    print("-" * 122)
+    print(f"{'task':15} {'answered_by':15} {'tool':26} {'sec':>6}  verdict")
+    print("-" * 116)
 
     rows = []
     for task in TASKS:
@@ -114,9 +149,9 @@ def main() -> int:
             result = post(args.base, "/api/chat", {"text": task["text"]})
         except Exception as exc:  # noqa: BLE001
             elapsed = round(time.monotonic() - started, 1)
-            print(f"{task['id']:15} {'-':22} {'-':26} {elapsed:>5}  request failed: {exc}")
-            rows.append({"task": task["id"], "answered_by": "", "tool": "", "seconds": elapsed,
-                         "verdict": f"request failed: {exc}", "answer": ""})
+            print(f"{task['id']:15} {'-':15} {'-':26} {elapsed:>6}  request failed: {exc}")
+            rows.append({"task": task["id"], "verdict": f"request failed: {exc}", "real": False,
+                         "answer": "", "seconds": elapsed})
             continue
         elapsed = round(time.monotonic() - started, 1)
 
@@ -126,25 +161,40 @@ def main() -> int:
         steps = result.get("steps") or []
         tools = ",".join(sorted({s.get("tool") or "" for s in steps if s.get("tool")})) or "-"
         answer = result.get("answer") or ""
-        real, why = judge(answer, task["expect"])
+        real, why = judge(answer, task)
+        approval = approval_state(steps)
 
-        print(f"{task['id']:15} {str(answered_by)[:22]:22} {tools[:26]:26} {elapsed:>5}  "
+        if task["id"] == "write-read":
+            report = workspace / "report.md"
+            if not report.is_file():
+                real, why = False, "report.md was never written"
+            else:
+                body = report.read_text(encoding="utf-8", errors="replace")
+                has_marker = MARKER in body
+                has_total = TOTAL in body
+                print(f"                report.md on disk: {len(body)} bytes, "
+                      f"marker={has_marker} total {TOTAL}={has_total}")
+                if not (has_marker and has_total):
+                    real = False
+                    why = ("report.md exists but " +
+                           ("lacks the marker " if not has_marker else "") +
+                           (f"lacks the total {TOTAL}" if not has_total else "")).strip()
+
+        print(f"{task['id']:15} {str(answered_by)[:15]:15} {tools[:26]:26} {elapsed:>6}  "
               f"{'REAL' if real else 'NO'} ({why})")
+        if approval:
+            print(f"                approval: {approval}")
         print(f"                answer: {trim(answer)}")
         rows.append({"task": task["id"], "answered_by": str(answered_by), "tool": tools,
-                     "seconds": elapsed, "verdict": why, "real": real, "answer": trim(answer, 500)})
+                     "seconds": elapsed, "verdict": why, "real": real,
+                     "approval": approval, "answer": trim(answer, 600)})
 
     report = workspace / "report.md"
     print("")
-    if report.is_file():
-        content = report.read_text(encoding="utf-8", errors="replace")
-        print(f"report.md on disk: {len(content)} bytes, marker present: {'HERM-AGENT-42' in content}")
-    else:
-        print("report.md on disk: MISSING")
-
+    print(f"report.md on disk at the end: {'yes' if report.is_file() else 'MISSING'}")
     Path("agentic-result.json").write_text(
-        json.dumps({"label": args.label, "settings": settings, "rows": rows}, ensure_ascii=False, indent=2),
-        encoding="utf-8")
+        json.dumps({"label": args.label, "settings": settings, "local": local, "rows": rows},
+                   ensure_ascii=False, indent=2), encoding="utf-8")
     return 0
 
 
