@@ -155,7 +155,7 @@ jobs:
           "SELFTEST: PASS"
 
       - name: Fetch the pinned model and runtime
-        if: ${{ github.event_name == 'push' || github.event.inputs.measure_jais == 'true' }}
+        if: always() && (github.event_name == 'push' || github.event.inputs.measure_jais == 'true')
         shell: pwsh
         run: |
           $data = Join-Path $env:LOCALAPPDATA "HERM\local"
@@ -187,7 +187,7 @@ jobs:
           "runtime: llama-server.exe and llama-bench.exe in place, b13417 cpu x64"
 
       - name: Measure Jais-3 3.7B on CPU
-        if: ${{ github.event_name == 'push' || github.event.inputs.measure_jais == 'true' }}
+        if: always() && (github.event_name == 'push' || github.event.inputs.measure_jais == 'true')
         shell: pwsh
         timeout-minutes: 30
         run: |
