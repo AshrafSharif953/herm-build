@@ -45,6 +45,9 @@ jobs:
           $tess = "C:\Program Files\Tesseract-OCR"
           if (Test-Path $tess) { $tess | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append; "tesseract: $tess" }
           else { "tesseract: NOT INSTALLED" }
+          choco install ffmpeg -y --no-progress | Out-String | Select-String -Pattern 'ffmpeg|Chocolatey installed' | ForEach-Object { $_.Line }
+          $cb = "C:\ProgramData\chocolatey\bin"
+          if (Test-Path $cb) { $cb | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
           $ff = Get-Command ffmpeg -ErrorAction SilentlyContinue
           if ($ff) { "ffmpeg: $($ff.Source)" } else { "ffmpeg: NOT FOUND" }
           $fp = Get-Command ffprobe -ErrorAction SilentlyContinue
