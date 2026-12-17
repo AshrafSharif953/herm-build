@@ -100,6 +100,11 @@ jobs:
 
       - name: Run the repo's acceptance script
         shell: pwsh
+        env:
+          # The script prints Arabic evidence; a Windows console defaults to a
+          # legacy code page and would kill it with UnicodeEncodeError.
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
         run: |
           Set-Location src
           python scripts/acceptance.py --require-model --data-dir $env:ACCEPT_DATA --workspace $env:ACCEPT_WS
