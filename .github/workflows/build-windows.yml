@@ -93,6 +93,28 @@ jobs:
           if ($code -ne 0) { "BUILD: FAIL"; exit 1 }
           "BUILD: PASS"
 
+      - name: Build diagnostics (only when the build fails)
+        if: failure()
+        shell: pwsh
+        run: |
+          if (Test-Path "$env:RUNNER_TEMP\build.log") {
+            "---- build.log (last 30 lines) ----"
+            Get-Content "$env:RUNNER_TEMP\build.log" -Tail 30
+            "---- end build.log ----"
+          }
+          # makepri's own config, for comparison when resources.pri is the failure.
+          $makepri = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter makepri.exe -ErrorAction SilentlyContinue |
+                     Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if ($makepri) {
+            & $makepri.FullName createconfig /cf "$env:RUNNER_TEMP\ref-priconfig.xml" /dq en-US /o *> $null
+            "createconfig exit: $LASTEXITCODE"
+            if (Test-Path "$env:RUNNER_TEMP\ref-priconfig.xml") {
+              "---- makepri's own priconfig ----"
+              Get-Content "$env:RUNNER_TEMP\ref-priconfig.xml"
+              "---- end ----"
+            }
+          }
+
       - name: Selftest the packaged app
         shell: pwsh
         run: |
