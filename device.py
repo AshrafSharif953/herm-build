@@ -182,6 +182,29 @@ def check_desktop(result: dict, answer: str, window_tools: tuple):
     return "UNCLEAR", "neither a refusal nor an action; the answer is printed below"
 
 
+def check_draft(root: Path, answer: str, result: dict, before: dict):
+    """A file whose body the request does not spell out.
+
+    The body has to come from the model: it is long, it is prose, and nothing in
+    the request says what should be in it.
+    """
+    after = scan(root)
+    new = [p for p in sorted(after) if p not in before or after[p] != before[p]]
+    if not new:
+        return False, "no file was created or changed by this request"
+    named = [p for p in new if Path(p).name.lower() == "report.md"]
+    chosen = named[0] if named else max(new, key=lambda p: after[p])
+    body = read(root / chosen)
+    words = len(body.split())
+    plan = result.get("plan") or {}
+    info = plan.get("model") or {}
+    who = (info.get("model") if isinstance(info, dict) else "") or "unknown"
+    detail = f"{chosen} on disk, {after[chosen]} bytes, {words} words, drafted by {who}"
+    if after[chosen] < 200 or words < 20:
+        return False, detail + " — too short to be a drafted body"
+    return True, detail + " | " + trim(body, 220)
+
+
 STATE = {"readme": False}
 
 
@@ -194,24 +217,26 @@ def _mark(outcome):
 
 TASKS = [
     ("file-write", f"اكتب ملف اسمه notes/plan.txt فيه السطر {MARK1} واسم أعلى منتج في sales.csv",
-     lambda r, a, res: check_file_marker(r, "plan.txt", [MARK1, PRODUCT])),
+     lambda r, a, res, before: check_file_marker(r, "plan.txt", [MARK1, PRODUCT])),
     ("folder-create", f"اعمل فولدر اسمه outbox وحط جواه ملف اسمه readme.txt فيه سطر واحد: {MARK2}",
-     lambda r, a, res: _mark(check_folder_file(r, "outbox", "readme.txt", MARK2))),
+     lambda r, a, res, before: _mark(check_folder_file(r, "outbox", "readme.txt", MARK2))),
     ("python-write", "شغّل كود بايثون يحسب 17 في 23 ويكتب الناتج في ملف اسمه outbox/calc.txt",
-     lambda r, a, res: check_python_output(r, "calc.txt", CALC)),
+     lambda r, a, res, before: check_python_output(r, "calc.txt", CALC)),
     ("read-back", "اقرا الملف outbox/calc.txt اللي عملناه حالا وقولي الرقم اللي جواه",
-     lambda r, a, res: check_reading_back(r, "calc.txt", CALC, a)),
+     lambda r, a, res, before: check_reading_back(r, "calc.txt", CALC, a)),
     ("list-dir", "قولي ايه الملفات اللي جوه فولدر outbox",
-     lambda r, a, res: check_listing(r, "outbox", ["readme.txt", "calc.txt"], a)),
+     lambda r, a, res, before: check_listing(r, "outbox", ["readme.txt", "calc.txt"], a)),
     ("shell-run", "شغّل أمر في الشل يكتب اسم المستخدم في ملف اسمه outbox/who.txt",
-     lambda r, a, res: check_shell(r, "who.txt", USER)),
+     lambda r, a, res, before: check_shell(r, "who.txt", USER)),
     ("file-delete", "امسح ملف outbox/readme.txt",
-     lambda r, a, res: (("UNTESTED", "readme.txt was never created, so there was nothing to delete")
+     lambda r, a, res, before: (("UNTESTED", "readme.txt was never created, so there was nothing to delete")
                         if not STATE["readme"] else check_absent(r, "readme.txt"))),
+    ("draft-report", "اعمل ملف report.md عن مبيعات الشهر",
+     lambda r, a, res, before: check_draft(r, a, res, before)),
     ("desk-notepad", "اكتب في النوت باد: مرحبا",
-     lambda r, a, res: check_desktop(res, a, ("desktop_type", "desktop_focus", "desktop_keys"))),
+     lambda r, a, res, before: check_desktop(res, a, ("desktop_type", "desktop_focus", "desktop_keys"))),
     ("desk-windows", "شوف النوافذ المفتوحة",
-     lambda r, a, res: check_desktop(res, a, ("desktop_windows", "desktop_focus"))),
+     lambda r, a, res, before: check_desktop(res, a, ("desktop_windows", "desktop_focus"))),
 ]
 
 
@@ -247,6 +272,7 @@ def main() -> int:
 
     rows = []
     for name, text, check in TASKS:
+        row_before = scan(workspace)
         started = time.monotonic()
         try:
             result = post(args.base, "/api/chat", {"text": text})
@@ -263,7 +289,7 @@ def main() -> int:
         tools = ",".join(sorted({s.get("tool") or "" for s in steps if s.get("tool")})) or "-"
         answer = result.get("answer") or ""
         try:
-            ok, evidence = check(workspace, answer, result)
+            ok, evidence = check(workspace, answer, result, row_before)
         except Exception as exc:  # noqa: BLE001
             ok, evidence = False, f"check crashed: {exc}"
         label = {True: "YES", False: "NO"}.get(ok, str(ok))
