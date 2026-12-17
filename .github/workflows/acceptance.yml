@@ -1,0 +1,84 @@
+name: acceptance
+
+# Black-box acceptance pass against the packaged app. Builds the .msix from the
+# private source, unpacks it, and drives it over HTTP the way a new user meets it.
+# Workflow and harness only: no source, no artifacts, no releases on this side.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: herm-acceptance
+  cancel-in-progress: false
+
+jobs:
+  acceptance:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out the private source
+        uses: actions/checkout@v4
+        with:
+          repository: AshrafSharif953/herm-ai
+          ref: main
+          token: ${{ secrets.SRC_TOKEN }}
+          path: src
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies
+        shell: pwsh
+        run: python -m pip install --upgrade --quiet pip pyinstaller pillow
+
+      - name: Build the package
+        shell: pwsh
+        run: |
+          $idPath = Join-Path $env:RUNNER_TEMP "identity.json"
+          $id = Get-Content src\packaging\msix\identity.json -Raw | ConvertFrom-Json
+          if ($id.identity_name -like 'PUT-THE-*' -or $id.publisher -like '*PUT-THE-*') {
+            $id.identity_name = 'AshrafSharif.HERMBuild'
+            $id.publisher = 'CN=00000000-0000-0000-0000-000000000000'
+            "identity: build-only, not submittable"
+          }
+          $id | ConvertTo-Json -Depth 6 | Set-Content $idPath
+          powershell -ExecutionPolicy Bypass -File src\packaging\msix\build.ps1 -IdentityFile $idPath -SkipTests *> "$env:RUNNER_TEMP\build.log"
+          if ($LASTEXITCODE -ne 0) {
+            "BUILD: FAIL"
+            Get-Content "$env:RUNNER_TEMP\build.log" -Tail 25
+            exit 1
+          }
+          "BUILD: PASS"
+
+      - name: Unpack the package
+        shell: pwsh
+        run: |
+          $msix = Get-ChildItem src\build\msix\*.msix | Select-Object -First 1
+          $pkg = Join-Path $env:RUNNER_TEMP "pkg"
+          Expand-Archive -Path $msix.FullName -DestinationPath $pkg -Force
+          "package: $($msix.Name) $($msix.Length) bytes sha256 $((Get-FileHash $msix.FullName -Algorithm SHA256).Hash)"
+          "exe: $(Test-Path (Join-Path $pkg 'HERM.exe'))"
+          "pkg=$pkg" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Acceptance pass
+        shell: pwsh
+        run: |
+          $src = (Resolve-Path src).Path
+          powershell -ExecutionPolicy Bypass -File acceptance.ps1 -Pkg $env:pkg -Src $src
+          "ACCEPTANCE exit: $LASTEXITCODE"
+
+      - name: Startup log on failure
+        if: failure()
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:LOCALAPPDATA "HERM\data\startup.log"
+          if (Test-Path $log) {
+            $lines = Get-Content $log
+            "---- startup.log: $($lines.Count) lines, last 40 ----"
+            $lines | Select-Object -Last 40
+          } else { "no startup.log at $log" }
