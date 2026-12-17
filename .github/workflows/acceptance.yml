@@ -19,6 +19,11 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
+      - name: Check out the harness
+        uses: actions/checkout@v4
+        with:
+          path: harness
+
       - name: Check out the private source
         uses: actions/checkout@v4
         with:
@@ -69,7 +74,7 @@ jobs:
         shell: pwsh
         run: |
           $src = (Resolve-Path src).Path
-          powershell -ExecutionPolicy Bypass -File acceptance.ps1 -Pkg $env:pkg -Src $src
+          powershell -ExecutionPolicy Bypass -File harness\acceptance.ps1 -Pkg $env:pkg -Src $src
           "ACCEPTANCE exit: $LASTEXITCODE"
 
       - name: Startup log on failure
