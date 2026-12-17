@@ -1,0 +1,124 @@
+name: packdiag
+
+# MakeAppx still refuses the payload at ed81f48 (0x8007007b) and the build's own
+# longest-path / odd-character report came up empty. This finds the entry by
+# bisection: move one child out, pack, and see which removal makes packing work.
+# Prints the culprit only, not the tree.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  packdiag:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out the private source
+        uses: actions/checkout@v4
+        with:
+          repository: AshrafSharif953/herm-ai
+          ref: main
+          token: ${{ secrets.SRC_TOKEN }}
+          path: src
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies
+        shell: pwsh
+        run: python -m pip install --upgrade --quiet pip pyinstaller pillow
+
+      - name: Build and keep the stage
+        shell: pwsh
+        run: |
+          "source HEAD: $(git -C src rev-parse --short HEAD)"
+          $idPath = Join-Path $env:RUNNER_TEMP "identity.json"
+          $id = Get-Content src\packaging\msix\identity.json -Raw | ConvertFrom-Json
+          if ($id.identity_name -like 'PUT-THE-*' -or $id.publisher -like '*PUT-THE-*') {
+            $id.identity_name = 'AshrafSharif.HERMBuild'
+            $id.publisher = 'CN=00000000-0000-0000-0000-000000000000'
+          }
+          $id | ConvertTo-Json -Depth 6 | Set-Content $idPath
+          powershell -ExecutionPolicy Bypass -File src\packaging\msix\build.ps1 -IdentityFile $idPath -SkipTests -KeepStage *> "$env:RUNNER_TEMP\build.log"
+          "build exit code: $LASTEXITCODE"
+          Get-Content "$env:RUNNER_TEMP\build.log" | Select-String -Pattern 'MakeAppx failed|makeappx failed' | Select-Object -Last 2
+          $global:LASTEXITCODE = 0
+
+      - name: Names a package is known to refuse
+        shell: pwsh
+        run: |
+          $stage = (Resolve-Path "src\build\msix\stage").Path
+          $all = Get-ChildItem $stage -Recurse -Force
+          "stage: $($all.Count) entries"
+          $suspect = @()
+          foreach ($e in $all) {
+            $rel = $e.FullName.Substring($stage.Length + 1)
+            $why = @()
+            if ($e.Name.StartsWith('.')) { $why += 'leading dot' }
+            if ($e.Name -match '[%#&+~{},;=!@$^`()\[\]]') { $why += 'punctuation MakeAppx has refused before' }
+            if ($e.Name -match '[^\x20-\x7e]') { $why += 'non-ASCII' }
+            if ($e.Name -match '[<>:"|?*\x00-\x1f]') { $why += 'illegal character' }
+            if ($e.Name.EndsWith('.') -or $e.Name.EndsWith(' ')) { $why += 'trailing dot or space' }
+            if ($rel.Length -gt 200) { $why += "long ($($rel.Length))" }
+            if ($why.Count) { $suspect += "$rel  <- $($why -join ', ')" }
+          }
+          "suspect entries: $($suspect.Count)"
+          $suspect | Select-Object -First 15
+          $dupes = $all | Group-Object { $_.FullName.ToLowerInvariant() } | Where-Object Count -gt 1
+          "duplicate paths ignoring case: $($dupes.Count)"
+          $dupes | Select-Object -First 5 | ForEach-Object { $_.Group[0].FullName.Substring($stage.Length + 1) }
+          $names = $all | Group-Object Name | Where-Object Count -gt 1 | Sort-Object Count -Descending | Select-Object -First 5
+          foreach ($n in $names) { "repeated name: $($n.Name) x$($n.Count)" }
+
+      - name: Bisect the payload
+        shell: pwsh
+        run: |
+          $stage = (Resolve-Path "src\build\msix\stage").Path
+          $work = Join-Path $env:RUNNER_TEMP "packwork"
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          $makeappx = (Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\makeappx.exe" | Select-Object -Last 1).FullName
+          "makeappx: $makeappx"
+          $script:packs = 0
+          $script:lastError = ""
+          $required = @("AppxManifest.xml", "resources.pri")
+          function Try-Pack([string]$dir) {
+            $out = Join-Path $work "probe.msix"
+            Remove-Item $out -Force -ErrorAction SilentlyContinue
+            $log = Join-Path $work "pack.log"
+            & $makeappx pack /d $dir /p $out /o *> $log
+            $code = $LASTEXITCODE
+            $script:packs++
+            if ($code -ne 0) { $script:lastError = (Get-Content $log | Select-String 'error' | Select-Object -Last 1).Line }
+            return ($code -eq 0)
+          }
+          $base = Try-Pack $stage
+          "baseline pack: $(if ($base) {'succeeded'} else {'failed'}) after $($script:packs) pack(s)"
+          if ($base) { "cannot reproduce: the payload packs clean here"; exit 0 }
+          "baseline error: $($script:lastError)"
+          function Find-Culprit([string]$dir) {
+            if ($script:packs -gt 240) { return "gave up after $($script:packs) packs" }
+            foreach ($child in (Get-ChildItem $dir -Force)) {
+              if ($required -contains $child.Name) { continue }
+              $stash = Join-Path $env:RUNNER_TEMP ("stash-" + [guid]::NewGuid().ToString('N'))
+              Move-Item -LiteralPath $child.FullName -Destination $stash
+              $ok = Try-Pack $stage
+              Move-Item -LiteralPath $stash -Destination $child.FullName
+              if ($ok) {
+                if ($child.PSIsContainer) {
+                  $deeper = Find-Culprit $child.FullName
+                  if ($deeper) { return $deeper }
+                  return "a whole folder is implicated: " + $child.FullName.Substring($stage.Length + 1)
+                }
+                return $child.FullName.Substring($stage.Length + 1)
+              }
+            }
+            return $null
+          }
+          $culprit = Find-Culprit $stage
+          "packs used: $($script:packs)"
+          if ($culprit) { "CULPRIT: $culprit" } else { "no single entry explains it: the error is not one payload name" }
