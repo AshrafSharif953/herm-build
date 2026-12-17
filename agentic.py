@@ -135,7 +135,11 @@ def main() -> int:
     settings = get(args.base, "/api/settings")
     local = get(args.base, "/api/local")
     print(f"== {args.label}")
-    print(f"app settings model : provider={settings.get('provider')} model={settings.get('model')}")
+    inner = settings.get("settings") or {}
+    print(f"app settings model : provider={inner.get('provider')!r} model={inner.get('model')!r} "
+          f"ready={inner.get('ready')}")
+    print(f"app preferred      : {json.dumps(settings.get('preferred'), ensure_ascii=False)}")
+    print(f"app providers      : {settings.get('providers')}")
     print(f"app local panel    : key={local.get('key')} installed={local.get('installed')} "
           f"detail={trim(str(local.get('detail')), 60)}")
     print("")
