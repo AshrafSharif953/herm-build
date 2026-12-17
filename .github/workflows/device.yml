@@ -1,0 +1,117 @@
+name: device
+
+# Can the packaged app act on the machine it is running on?
+# Arabic requests through the app's own /api/chat, then the disk is checked.
+# Workflow and harness only: no source, no artifacts, no releases here.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: herm-device
+  cancel-in-progress: false
+
+jobs:
+  device:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      ACCEPT_DATA: C:\herm-dev\data
+      ACCEPT_WS: C:\herm-dev\workspace
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+    steps:
+      - name: Check out the harness
+        uses: actions/checkout@v4
+        with:
+          path: harness
+
+      - name: Check out the private source
+        uses: actions/checkout@v4
+        with:
+          repository: AshrafSharif953/herm-ai
+          ref: main
+          token: ${{ secrets.SRC_TOKEN }}
+          path: src
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies
+        shell: pwsh
+        run: python -m pip install --upgrade --quiet pip pyinstaller pillow
+
+      - name: Build the package
+        shell: pwsh
+        run: |
+          "source HEAD: $(git -C src rev-parse --short HEAD)"
+          $idPath = Join-Path $env:RUNNER_TEMP "identity.json"
+          $id = Get-Content src\packaging\msix\identity.json -Raw | ConvertFrom-Json
+          if ($id.identity_name -like 'PUT-THE-*' -or $id.publisher -like '*PUT-THE-*') {
+            $id.identity_name = 'AshrafSharif.HERMBuild'
+            $id.publisher = 'CN=00000000-0000-0000-0000-000000000000'
+          }
+          $id | ConvertTo-Json -Depth 6 | Set-Content $idPath
+          powershell -ExecutionPolicy Bypass -File src\packaging\msix\build.ps1 -IdentityFile $idPath -SkipTests *> "$env:RUNNER_TEMP\build.log"
+          if ($LASTEXITCODE -ne 0) { "BUILD: FAIL"; Get-Content "$env:RUNNER_TEMP\build.log" -Tail 25; exit 1 }
+          $msix = Get-ChildItem src\build\msix\*.msix | Select-Object -First 1
+          Expand-Archive -Path $msix.FullName -DestinationPath "C:\herm-pkg" -Force
+          "BUILD: PASS  $($msix.Name)"
+
+      - name: Can the packaged app grant itself shell access?
+        shell: pwsh
+        run: |
+          # The source CLI has a `grant` verb. The packaged entry point has its own
+          # argument list; this shows what a user of the .msix actually gets.
+          $out = Join-Path $env:RUNNER_TEMP "grant.out"
+          $err = Join-Path $env:RUNNER_TEMP "grant.err"
+          $p = Start-Process -FilePath "C:\herm-pkg\HERM.exe" -PassThru -NoNewWindow `
+               -ArgumentList @("grant","researcher","shell","--data-dir",$env:ACCEPT_DATA) `
+               -RedirectStandardOutput $out -RedirectStandardError $err
+          if (-not $p.WaitForExit(25000)) { $p.Kill(); "grant verb: still running after 25s (killed)" }
+          else {
+            "grant verb: exit code $($p.ExitCode)"
+            if (Test-Path $err) { Get-Content $err | Select-Object -First 3 }
+            if (Test-Path $out) { Get-Content $out | Select-Object -First 3 }
+          }
+          $shell = Join-Path $env:ACCEPT_DATA "herm.sqlite3"
+          "data dir files: $((Get-ChildItem $env:ACCEPT_DATA -ErrorAction SilentlyContinue | Measure-Object).Count)"
+
+      - name: Device pass through the packaged app
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:ACCEPT_DATA, $env:ACCEPT_WS | Out-Null
+          $p = Start-Process -FilePath "C:\herm-pkg\HERM.exe" -PassThru -ArgumentList @("--port","8791","--no-browser","--data-dir",$env:ACCEPT_DATA,"--workspace",$env:ACCEPT_WS)
+          $base = "http://127.0.0.1:8791"
+          $up = $false
+          for ($i=0; $i -lt 240; $i++) { Start-Sleep -Milliseconds 500; try { $null = Invoke-RestMethod "$base/api/status" -TimeoutSec 3; $up = $true; break } catch {} }
+          if (-not $up) { "APP: never answered"; exit 1 }
+          "app: served on $base"
+          $exit = 0
+          $body = @{ model = "jais-3-3.7b" } | ConvertTo-Json -Compress
+          try { $null = Invoke-RestMethod "$base/api/local/download" -Method Post -ContentType "application/json" -Body $body -TimeoutSec 60 } catch {}
+          $sw = [Diagnostics.Stopwatch]::StartNew(); $installed = $false
+          while ($sw.Elapsed.TotalSeconds -lt 900) {
+            Start-Sleep -Seconds 5
+            $l = Invoke-RestMethod "$base/api/local" -TimeoutSec 30
+            if ($l.key -eq "jais-3-3.7b" -and $l.installed -eq $true) { $installed = $true; break }
+          }
+          "model jais-3-3.7b : installed=$installed after $([math]::Round($sw.Elapsed.TotalSeconds,0))s detail=$($l.detail)"
+          python harness\device.py --base $base --workspace $env:ACCEPT_WS
+          if ($LASTEXITCODE -ne 0) { $exit = 1 }
+          try { $null = Invoke-RestMethod "$base/api/quit" -Method Post -ContentType "application/json" -Body '{}' -TimeoutSec 30 } catch {}
+          $null = $p.WaitForExit(30000)
+          exit $exit
+
+      - name: Startup log on failure
+        if: failure()
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:ACCEPT_DATA "startup.log"
+          if (Test-Path $log) { $lines = Get-Content $log; "---- startup.log: $($lines.Count) lines, last 40 ----"; $lines | Select-Object -Last 40 }
+          else { "no startup.log at $log" }
