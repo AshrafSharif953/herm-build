@@ -137,8 +137,12 @@ jobs:
           }
           $log = Join-Path $env:LOCALAPPDATA "HERM\data\startup.log"
           if (Test-Path $log) {
-            "---- startup.log (last 80 lines) ----"
-            Get-Content $log -Tail 80
+            $lines = Get-Content $log
+            "---- startup.log: $($lines.Count) lines ----"
+            "---- first 45 ----"
+            $lines | Select-Object -First 45
+            "---- last 45 ----"
+            $lines | Select-Object -Last 45
             "---- end startup.log ----"
           } else {
             "startup.log not found at $log"
