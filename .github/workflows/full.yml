@@ -134,6 +134,7 @@ jobs:
         continue-on-error: true
         run: |
           $code = 0
+          $devkey = "qwen2.5-1.5b"
           $data = "C:\herm-full\data-device"; $ws = "C:\herm-full\ws-device"
           New-Item -ItemType Directory -Force -Path $data, $ws | Out-Null
           $base = "http://127.0.0.1:8794"
@@ -142,15 +143,22 @@ jobs:
           for ($i=0; $i -lt 240; $i++) { Start-Sleep -Milliseconds 500; try { $null = Invoke-RestMethod "$base/api/status" -TimeoutSec 3; $up = $true; break } catch {} }
           if (-not $up) { "APP (device): never answered"; $code = 1 }
           else {
-            $body = @{ model = "jais-3-3.7b" } | ConvertTo-Json -Compress
+            $body = @{ model = $devkey } | ConvertTo-Json -Compress
             try { $null = Invoke-RestMethod "$base/api/local/download" -Method Post -ContentType "application/json" -Body $body -TimeoutSec 60 } catch {}
             $sw = [Diagnostics.Stopwatch]::StartNew(); $installed = $false
             while ($sw.Elapsed.TotalSeconds -lt 900) {
               Start-Sleep -Seconds 5
               $l = Invoke-RestMethod "$base/api/local" -TimeoutSec 30
-              if ($l.key -eq "jais-3-3.7b" -and $l.installed -eq $true) { $installed = $true; break }
+              if ($l.key -eq $devkey -and $l.installed -eq $true) { $installed = $true; break }
             }
-            "model jais-3-3.7b (device) : installed=$installed after $([math]::Round($sw.Elapsed.TotalSeconds,0))s detail=$($l.detail)"
+            "model $devkey (device) : installed=$installed after $([math]::Round($sw.Elapsed.TotalSeconds,0))s detail=$($l.detail)"
+            $probe = @{ text = "مرحبا، انت مين؟" } | ConvertTo-Json -Compress
+            try {
+              $w = Invoke-RestMethod "$base/api/chat" -Method Post -ContentType "application/json; charset=utf-8" -Body $probe -TimeoutSec 300
+              $who = $w.plan.model.model
+              "warm-up answered_by: $who"
+              if (-not $who -or $who -eq "herm-builtin-ru") { "WARNING: the model did not engage in the device app; the table below is the rule engine" }
+            } catch { "warm-up failed: $_" }
             python harness\device.py --base $base --workspace $ws
             if ($LASTEXITCODE -ne 0) { $code = 1 }
             try { $null = Invoke-RestMethod "$base/api/quit" -Method Post -ContentType "application/json" -Body '{}' -TimeoutSec 30 } catch {}
