@@ -93,8 +93,15 @@ jobs:
             if ((Test-Path $modelFile) -and (Get-Item $modelFile).Length -gt 3000000000) { break }
           }
           $state = Invoke-RestMethod "$base/api/local" -TimeoutSec 30
+          $local = Join-Path $env:ACCEPT_DATA "local"
+          $binary = Get-ChildItem -Path $local -Recurse -Filter llama-server.exe -ErrorAction SilentlyContinue | Select-Object -First 1
           "model file: present=$(Test-Path $modelFile) size=$(if (Test-Path $modelFile) { (Get-Item $modelFile).Length } else { 0 }) after $([math]::Round($sw.Elapsed.TotalSeconds,0))s"
-          "state: installed=$($state.installed) binary=$(Test-Path (Join-Path $env:ACCEPT_DATA 'local\llama-server.exe'))"
+          "runtime binary: present=$([bool]$binary) path=$(if ($binary) { $binary.FullName } else { 'none under ' + $local })"
+          "state: installed=$($state.installed)"
+          $missing = @()
+          if (-not (Test-Path $modelFile)) { $missing += "the model file" }
+          if (-not $binary) { $missing += "the llama.cpp runtime" }
+          "artefact missing: $(if ($missing.Count) { $missing -join ' and ' } else { 'none' })"
           try { $null = Invoke-RestMethod "$base/api/quit" -Method Post -ContentType "application/json" -Body '{}' -TimeoutSec 30 } catch {}
           $null = $p.WaitForExit(30000)
 
