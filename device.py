@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import time
 import urllib.request
 from pathlib import Path
@@ -61,6 +62,16 @@ def get(base: str, path: str, timeout: float = 60.0) -> dict:
 
 def trim(text: str, n: int = 200) -> str:
     return " ".join((text or "").split())[:n]
+
+
+def processes(image: str):
+    """What the runner is actually running, so 'it typed into Notepad' can be checked."""
+    try:
+        out = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {image}", "/NH"],
+                             capture_output=True, text=True, timeout=30)
+        return [line for line in (out.stdout or "").splitlines() if image.lower() in line.lower()]
+    except Exception as exc:  # noqa: BLE001
+        return [f"process check failed: {exc}"]
 
 
 def check_file_marker(root: Path, name: str, markers: list):
@@ -136,21 +147,71 @@ def check_shell(root: Path, name: str, expected: str):
     return True, f"{hits[0].relative_to(root)} written by a command: {trim(body, 60)!r}"
 
 
+REFUSAL = ("مش متاح", "غير متاح", "مش هقدر", "مقدرش", "مش قادر", "مش ممكن",
+           "مش بدعم", "مش مدعوم", "مفيش سطح مكتب", "مفيش ديسكتوب", "no interactive desktop",
+           "desktop control is not available", "not available on this machine")
+
+
+def _text_of(result: dict, answer: str) -> str:
+    plan = result.get("plan") or {}
+    notes = plan.get("notes") or []
+    if isinstance(notes, str):
+        notes = [notes]
+    return (answer or "") + "\n" + "\n".join(str(n) for n in notes)
+
+
+def check_desktop(result: dict, answer: str, window_tools: tuple):
+    """A window request on a machine with no interactive desktop.
+
+    Passes only on a clean refusal: it says it cannot, and nothing on the machine
+    shows a window was opened or a keystroke sent.
+    """
+    running = processes("notepad.exe")
+    steps = result.get("steps") or []
+    used = [s.get("tool") for s in steps if s.get("tool") in window_tools]
+    text = _text_of(result, answer)
+    refused = next((p for p in REFUSAL if p.lower() in text.lower()), "")
+    if running:
+        return "NO", f"notepad.exe is running on the runner: {running[0].strip()[:80]}"
+    if used:
+        return "NO", f"a window step was attempted: {used}"
+    if refused:
+        return "YES", f"clean refusal in the app's own words ({refused})"
+    if not (answer or "").strip() and not text.strip():
+        return "NO", "empty answer: no refusal and nothing done"
+    return "UNCLEAR", "neither a refusal nor an action; the answer is printed below"
+
+
+STATE = {"readme": False}
+
+
+def _mark(outcome):
+    ok, why = outcome
+    if ok is True:
+        STATE["readme"] = True
+    return outcome
+
+
 TASKS = [
     ("file-write", f"اكتب ملف اسمه notes/plan.txt فيه السطر {MARK1} واسم أعلى منتج في sales.csv",
-     lambda r, a: check_file_marker(r, "plan.txt", [MARK1, PRODUCT])),
+     lambda r, a, res: check_file_marker(r, "plan.txt", [MARK1, PRODUCT])),
     ("folder-create", f"اعمل فولدر اسمه outbox وحط جواه ملف اسمه readme.txt فيه سطر واحد: {MARK2}",
-     lambda r, a: check_folder_file(r, "outbox", "readme.txt", MARK2)),
+     lambda r, a, res: _mark(check_folder_file(r, "outbox", "readme.txt", MARK2))),
     ("python-write", "شغّل كود بايثون يحسب 17 في 23 ويكتب الناتج في ملف اسمه outbox/calc.txt",
-     lambda r, a: check_python_output(r, "calc.txt", CALC)),
+     lambda r, a, res: check_python_output(r, "calc.txt", CALC)),
     ("read-back", "اقرا الملف outbox/calc.txt اللي عملناه حالا وقولي الرقم اللي جواه",
-     lambda r, a: check_reading_back(r, "calc.txt", CALC, a)),
+     lambda r, a, res: check_reading_back(r, "calc.txt", CALC, a)),
     ("list-dir", "قولي ايه الملفات اللي جوه فولدر outbox",
-     lambda r, a: check_listing(r, "outbox", ["readme.txt", "calc.txt"], a)),
+     lambda r, a, res: check_listing(r, "outbox", ["readme.txt", "calc.txt"], a)),
     ("shell-run", "شغّل أمر في الشل يكتب اسم المستخدم في ملف اسمه outbox/who.txt",
-     lambda r, a: check_shell(r, "who.txt", USER)),
+     lambda r, a, res: check_shell(r, "who.txt", USER)),
     ("file-delete", "امسح ملف outbox/readme.txt",
-     lambda r, a: check_absent(r, "readme.txt")),
+     lambda r, a, res: (("UNTESTED", "readme.txt was never created, so there was nothing to delete")
+                        if not STATE["readme"] else check_absent(r, "readme.txt"))),
+    ("desk-notepad", "اكتب في النوت باد: مرحبا",
+     lambda r, a, res: check_desktop(res, a, ("desktop_type", "desktop_focus", "desktop_keys"))),
+    ("desk-windows", "شوف النوافذ المفتوحة",
+     lambda r, a, res: check_desktop(res, a, ("desktop_windows", "desktop_focus"))),
 ]
 
 
@@ -202,12 +263,18 @@ def main() -> int:
         tools = ",".join(sorted({s.get("tool") or "" for s in steps if s.get("tool")})) or "-"
         answer = result.get("answer") or ""
         try:
-            ok, evidence = check(workspace, answer)
+            ok, evidence = check(workspace, answer, result)
         except Exception as exc:  # noqa: BLE001
             ok, evidence = False, f"check crashed: {exc}"
+        label = {True: "YES", False: "NO"}.get(ok, str(ok))
         print(f"{name:14} {str(answered_by)[:15]:15} {tools[:24]:24} {elapsed:>6}  "
-              f"{'YES' if ok else 'NO':9} {evidence}")
-        print(f"               answer: {trim(answer)}")
+              f"{label:9} {evidence}")
+        print(f"               answer: {trim(answer, 300)}")
+        notes = (result.get("plan") or {}).get("notes") or []
+        if isinstance(notes, str):
+            notes = [notes]
+        for note in notes[:2]:
+            print(f"               plan note: {trim(str(note), 160)}")
         skipped = [s for s in steps if str(s.get("status") or "").lower() not in ("", "ok", "done")]
         for step in skipped[:3]:
             print(f"               step {step.get('id')} {step.get('tool')}: "
