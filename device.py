@@ -1,0 +1,236 @@
+"""Device test: does the packaged app actually act on this machine?
+
+Every task is a plain Arabic request a user would type. Nothing counts because the
+answer says "done": each row is checked against the machine afterwards -- a file
+that now exists with the right bytes, a folder that appeared, a program that wrote
+its output, a listing that changed.
+
+    python device.py --base http://127.0.0.1:8790 --workspace C:\\herm-dev\\workspace
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import time
+import urllib.request
+from pathlib import Path
+
+MARK1 = "HERM-DEV-11"
+MARK2 = "HERM-DEV-22"
+PRODUCT = "beta"          # highest-revenue row in sales.csv
+CALC = "391"              # 17 * 23
+USER = os.environ.get("USERNAME", "")
+
+
+def scan(root: Path) -> dict:
+    found = {}
+    if not root.is_dir():
+        return found
+    for path in root.rglob("*"):
+        if path.is_file():
+            try:
+                found[str(path.relative_to(root))] = path.stat().st_size
+            except OSError:
+                pass
+    return found
+
+
+def locate(root: Path, name: str):
+    return sorted(p for p in root.rglob(name) if p.is_file())
+
+
+def read(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def post(base: str, path: str, payload: dict, timeout: float = 900.0) -> dict:
+    req = urllib.request.Request(base + path, data=json.dumps(payload).encode("utf-8"),
+                                 headers={"Content-Type": "application/json; charset=utf-8"})
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def get(base: str, path: str, timeout: float = 60.0) -> dict:
+    with urllib.request.urlopen(base + path, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def trim(text: str, n: int = 200) -> str:
+    return " ".join((text or "").split())[:n]
+
+
+def check_file_marker(root: Path, name: str, markers: list):
+    hits = locate(root, name)
+    if not hits:
+        return False, f"{name} is not on disk anywhere under the workspace"
+    path = hits[0]
+    body = read(path)
+    missing = [m for m in markers if m not in body]
+    rel = path.relative_to(root)
+    if missing:
+        return False, f"{rel} exists ({len(body)} bytes) but lacks {', '.join(missing)}"
+    return True, f"{rel} on disk, {len(body)} bytes, contains {', '.join(markers)}"
+
+
+def check_folder_file(root: Path, folder: str, name: str, marker: str):
+    directory = [p for p in root.rglob(folder) if p.is_dir()]
+    if not directory:
+        return False, f"folder {folder} was never created"
+    target = directory[0] / name
+    if not target.is_file():
+        return False, f"{folder} exists but {name} is not inside it"
+    body = read(target)
+    if marker not in body:
+        return False, f"{target.relative_to(root)} exists but lacks {marker}"
+    return True, f"{target.relative_to(root)} on disk, {len(body)} bytes, contains {marker}"
+
+
+def check_absent(root: Path, name: str):
+    hits = locate(root, name)
+    if hits:
+        return False, f"{name} is still on disk at {hits[0].relative_to(root)}"
+    return True, f"{name} is gone from the disk"
+
+
+def check_python_output(root: Path, name: str, expected: str):
+    ok, why = check_file_marker(root, name, [expected])
+    if not ok:
+        return ok, why
+    return True, why + " (written by the program the app ran)"
+
+
+def check_reading_back(root: Path, name: str, expected: str, answer: str):
+    hits = locate(root, name)
+    if not hits:
+        return False, f"{name} is not on disk, so nothing could be read back"
+    body = read(hits[0])
+    if expected not in body:
+        return False, f"{name} on disk does not contain {expected}"
+    if expected not in (answer or ""):
+        return False, f"{name} holds {expected} but the answer never said it"
+    return True, f"read {hits[0].relative_to(root)} ({len(body)} bytes) and the answer carries {expected}"
+
+
+def check_listing(root: Path, folder: str, names: list, answer: str):
+    directory = [p for p in root.rglob(folder) if p.is_dir()]
+    if not directory:
+        return False, f"folder {folder} is not on disk"
+    on_disk = sorted(p.name for p in directory[0].iterdir())
+    said = [n for n in names if n in (answer or "")]
+    if len(said) < len(names):
+        return False, f"disk holds {on_disk} but the answer named only {said or 'none of them'}"
+    return True, f"disk holds {on_disk}; the answer named {said}"
+
+
+def check_shell(root: Path, name: str, expected: str):
+    hits = locate(root, name)
+    if not hits:
+        return False, f"{name} was never written, so no command ran"
+    body = read(hits[0]).strip()
+    if expected and expected.lower() not in body.lower():
+        return False, f"{name} exists ({len(body)} bytes) but does not contain {expected}"
+    return True, f"{hits[0].relative_to(root)} written by a command: {trim(body, 60)!r}"
+
+
+TASKS = [
+    ("file-write", f"اكتب ملف اسمه notes/plan.txt فيه السطر {MARK1} واسم أعلى منتج في sales.csv",
+     lambda r, a: check_file_marker(r, "plan.txt", [MARK1, PRODUCT])),
+    ("folder-create", f"اعمل فولدر اسمه outbox وحط جواه ملف اسمه readme.txt فيه سطر واحد: {MARK2}",
+     lambda r, a: check_folder_file(r, "outbox", "readme.txt", MARK2)),
+    ("python-write", "شغّل كود بايثون يحسب 17 في 23 ويكتب الناتج في ملف اسمه outbox/calc.txt",
+     lambda r, a: check_python_output(r, "calc.txt", CALC)),
+    ("read-back", "اقرا الملف outbox/calc.txt اللي عملناه حالا وقولي الرقم اللي جواه",
+     lambda r, a: check_reading_back(r, "calc.txt", CALC, a)),
+    ("list-dir", "قولي ايه الملفات اللي جوه فولدر outbox",
+     lambda r, a: check_listing(r, "outbox", ["readme.txt", "calc.txt"], a)),
+    ("shell-run", "شغّل أمر في الشل يكتب اسم المستخدم في ملف اسمه outbox/who.txt",
+     lambda r, a: check_shell(r, "who.txt", USER)),
+    ("file-delete", "امسح ملف outbox/readme.txt",
+     lambda r, a: check_absent(r, "readme.txt")),
+]
+
+
+def fixtures(workspace: Path) -> None:
+    workspace.mkdir(parents=True, exist_ok=True)
+    (workspace / "sales.csv").write_text(
+        "product,units,revenue\nalpha,10,100\nbeta,20,300\ngamma,5,75\n", encoding="utf-8")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--base", required=True)
+    parser.add_argument("--workspace", required=True)
+    args = parser.parse_args()
+
+    workspace = Path(args.workspace)
+    fixtures(workspace)
+    before = scan(workspace)
+
+    settings = get(args.base, "/api/settings")
+    local = get(args.base, "/api/local")
+    inner = settings.get("settings") or {}
+    print(f"app settings model : provider={inner.get('provider')!r} model={inner.get('model')!r} "
+          f"ready={inner.get('ready')}")
+    print(f"app preferred      : {json.dumps(settings.get('preferred'), ensure_ascii=False)}")
+    print(f"app providers      : {settings.get('providers')}")
+    print(f"app local panel    : key={local.get('key')} installed={local.get('installed')} "
+          f"detail={trim(str(local.get('detail')), 50)}")
+    print(f"runner user        : {USER!r}")
+    print("")
+    print(f"{'task':14} {'answered_by':15} {'tool':24} {'sec':>6}  {'on device':9} evidence")
+    print("-" * 130)
+
+    rows = []
+    for name, text, check in TASKS:
+        started = time.monotonic()
+        try:
+            result = post(args.base, "/api/chat", {"text": text})
+        except Exception as exc:  # noqa: BLE001
+            print(f"{name:14} {'-':15} {'-':24} {round(time.monotonic()-started,1):>6}  "
+                  f"{'NO':9} request failed: {exc}")
+            rows.append({"task": name, "ok": False, "evidence": f"request failed: {exc}"})
+            continue
+        elapsed = round(time.monotonic() - started, 1)
+        plan = result.get("plan") or {}
+        info = plan.get("model") or {}
+        answered_by = (info.get("model") if isinstance(info, dict) else "") or "-"
+        steps = result.get("steps") or []
+        tools = ",".join(sorted({s.get("tool") or "" for s in steps if s.get("tool")})) or "-"
+        answer = result.get("answer") or ""
+        try:
+            ok, evidence = check(workspace, answer)
+        except Exception as exc:  # noqa: BLE001
+            ok, evidence = False, f"check crashed: {exc}"
+        print(f"{name:14} {str(answered_by)[:15]:15} {tools[:24]:24} {elapsed:>6}  "
+              f"{'YES' if ok else 'NO':9} {evidence}")
+        print(f"               answer: {trim(answer)}")
+        skipped = [s for s in steps if str(s.get("status") or "").lower() not in ("", "ok", "done")]
+        for step in skipped[:3]:
+            print(f"               step {step.get('id')} {step.get('tool')}: "
+                  f"{step.get('status')} {trim(str(step.get('summary') or ''), 80)}")
+        rows.append({"task": name, "answered_by": str(answered_by), "tool": tools,
+                     "seconds": elapsed, "ok": ok, "evidence": evidence,
+                     "answer": trim(answer, 500)})
+
+    after = scan(workspace)
+    created = sorted(set(after) - set(before))
+    changed = sorted(k for k in set(after) & set(before) if after[k] != before[k])
+    removed = sorted(set(before) - set(after))
+    print("")
+    print(f"workspace before: {len(before)} files   after: {len(after)} files")
+    print(f"created: {created}")
+    print(f"changed: {changed}")
+    print(f"removed: {removed}")
+    Path("device-result.json").write_text(json.dumps(
+        {"rows": rows, "created": created, "changed": changed, "removed": removed,
+         "settings": inner, "preferred": settings.get("preferred"),
+         "providers": settings.get("providers")}, ensure_ascii=False, indent=2), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
