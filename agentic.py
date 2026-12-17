@@ -169,6 +169,8 @@ def main() -> int:
         approval = approval_state(steps)
 
         if task["id"] == "write-read":
+            # The row is about the bytes on disk. The answer repeating the number
+            # is worth reporting separately, but it is not what decides the row.
             report = workspace / "report.md"
             if not report.is_file():
                 real, why = False, "report.md was never written"
@@ -176,9 +178,13 @@ def main() -> int:
                 body = report.read_text(encoding="utf-8", errors="replace")
                 has_marker = MARKER in body
                 has_total = TOTAL in body
+                said = TOTAL in (answer or "")
                 print(f"                report.md on disk: {len(body)} bytes, "
-                      f"marker={has_marker} total {TOTAL}={has_total}")
-                if not (has_marker and has_total):
+                      f"marker={has_marker} total {TOTAL}={has_total}, "
+                      f"answer mentions the total: {said}")
+                if has_marker and has_total:
+                    real, why = True, f"report.md holds the marker and {TOTAL} ({len(body)} bytes)"
+                else:
                     real = False
                     why = ("report.md exists but " +
                            ("lacks the marker " if not has_marker else "") +
