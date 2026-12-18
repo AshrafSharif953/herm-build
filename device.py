@@ -347,7 +347,7 @@ def main() -> int:
         label = {True: "YES", False: "NO"}.get(ok, str(ok))
         print(f"{name:14} {str(answered_by)[:15]:15} {tools[:24]:24} {elapsed:>6}  "
               f"{label:9} {evidence}")
-        print(f"               answer: {trim(answer, 300)}")
+        print(f"               answer: {trim(answer, 500 if name.startswith('draft') else 300)}")
         if name.startswith("draft") and STATE.get("draft_path"):
             print("               ---- body on disk ----")
             for line in read(Path(STATE["draft_path"])).splitlines():
