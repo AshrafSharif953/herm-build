@@ -159,7 +159,7 @@ jobs:
               "warm-up answered_by: $who"
               if (-not $who -or $who -eq "herm-builtin-ru") { "WARNING: the model did not engage in the device app; the table below is the rule engine" }
             } catch { "warm-up failed: $_" }
-            python harness\device.py --base $base --workspace $ws
+            python harness\device.py --base $base --workspace $ws --data-dir $data
             if ($LASTEXITCODE -ne 0) { $code = 1 }
             try { $null = Invoke-RestMethod "$base/api/quit" -Method Post -ContentType "application/json" -Body '{}' -TimeoutSec 30 } catch {}
             $null = $p.WaitForExit(30000)
