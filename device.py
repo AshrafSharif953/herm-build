@@ -242,6 +242,7 @@ def check_draft(root: Path, answer: str, result: dict, before: dict, want: str =
     STATE["draft_path"] = str(root / chosen)
     detail = (f"{chosen} on disk, {after[chosen]} bytes, {words} words, drafted by {who}; "
               + bytes_note(answer, after[chosen]) + "; " + says_total(answer, TOTAL) + "; "
+              + f"total {TOTAL} in the bytes: {'yes' if TOTAL in body else 'no'}; "
               f"figures {found[:12]}" + (f"; NOT from the tools: {unexpected[:12]}" if unexpected else ""))
     if after[chosen] < 200 or words < 20:
         return False, detail + " — too short to be a drafted body"
@@ -297,6 +298,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", required=True)
     parser.add_argument("--workspace", required=True)
+    parser.add_argument("--data-dir", default="", help="the app's data dir, to look for task.md files")
     args = parser.parse_args()
 
     workspace = Path(args.workspace)
@@ -371,6 +373,13 @@ def main() -> int:
     print(f"created: {created}")
     print(f"changed: {changed}")
     print(f"removed: {removed}")
+    if args.data_dir:
+        projects = Path(args.data_dir) / "projects"
+        stray = sorted(p for p in projects.rglob("task*.md")) if projects.is_dir() else []
+        print("")
+        print(f"task.md files in the app's project folders: {len(stray)}")
+        for path in stray[:6]:
+            print(f"  {path.relative_to(Path(args.data_dir))}  {path.stat().st_size} bytes")
     Path("device-result.json").write_text(json.dumps(
         {"rows": rows, "created": created, "changed": changed, "removed": removed,
          "settings": inner, "preferred": settings.get("preferred"),
