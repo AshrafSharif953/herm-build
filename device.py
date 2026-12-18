@@ -242,7 +242,9 @@ def check_draft(root: Path, answer: str, result: dict, before: dict, want: str =
     STATE["draft_path"] = str(root / chosen)
     detail = (f"{chosen} on disk, {after[chosen]} bytes, {words} words, drafted by {who}; "
               + bytes_note(answer, after[chosen]) + "; " + says_total(answer, TOTAL) + "; "
-              + f"total {TOTAL} in the bytes: {'yes' if TOTAL in body else 'no'}; "
+              + f"in the bytes: 100={'yes' if '100' in body else 'no'} "
+              + f"300={'yes' if '300' in body else 'no'} "
+              + f"{TOTAL}={'yes' if TOTAL in body else 'no'}; "
               f"figures {found[:12]}" + (f"; NOT from the tools: {unexpected[:12]}" if unexpected else ""))
     if after[chosen] < 200 or words < 20:
         return False, detail + " — too short to be a drafted body"
